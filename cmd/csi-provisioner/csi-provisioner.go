@@ -64,6 +64,7 @@ import (
 
 	"github.com/kubernetes-csi/csi-lib-utils/leaderelection"
 	"github.com/kubernetes-csi/csi-lib-utils/metrics"
+	"github.com/kubernetes-csi/csi-lib-utils/secretcache"
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
 	"github.com/kubernetes-csi/external-provisioner/v6/pkg/capacity"
 	"github.com/kubernetes-csi/external-provisioner/v6/pkg/capacity/topology"
@@ -93,8 +94,8 @@ var (
 	extraCreateMetadata = flag.Bool("extra-create-metadata", false, "If set, add pv/pvc metadata to plugin create requests as parameters.")
 	enableProfile       = flag.Bool("enable-pprof", false, "Enable pprof profiling on the TCP network address specified by --http-endpoint. The HTTP path is `/debug/pprof/`.")
 
-	secretCacheTTL        = flag.Duration("secret-cache-ttl", 0, "How long the data of the Secrets holding provisioner credentials is cached. Rotated or deleted Secrets are noticed only after this time. 0 disables the cache, every CreateVolume and DeleteVolume then reads its Secret from the API server.")
-	secretCacheMaxEntries = flag.Int("secret-cache-max-entries", 128, "Maximum number of Secrets held by the cache enabled with --secret-cache-ttl. Secrets read while the cache is full are not cached.")
+	secretCacheTTL        = flag.Duration("secret-cache-ttl", 0, "How long the data of the Secrets holding provisioner credentials is cached. An entry expires this long after it was read (use does not extend it). Rotated or deleted Secrets are noticed by then, or earlier, possibly after several attempts, when the CSI driver refuses the cached credentials (gRPC Unauthenticated or PermissionDenied). Must not be negative. 0 disables the cache, every CreateVolume and DeleteVolume then reads its Secret from the API server.")
+	secretCacheMaxEntries = flag.Int("secret-cache-max-entries", 128, "Maximum number of Secrets held by the cache enabled with --secret-cache-ttl. When the cache is full, the least recently used Secret is evicted. Ignored when --secret-cache-ttl is 0, must be at least 1 otherwise.")
 
 	defaultFSType = flag.String("default-fstype", "", "The default filesystem type of the volume to provision when fstype is unspecified in the StorageClass. If the default is not set and fstype is unset in the StorageClass, then no fstype will be set")
 
@@ -449,6 +450,12 @@ func main() {
 		pvcNodeStore = ctrl.NewInMemoryStore()
 	}
 
+	secretCache, err := secretcache.New(ctx, clientset, *secretCacheTTL, *secretCacheMaxEntries)
+	if err != nil {
+		klog.Error(err.Error())
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+
 	// Create the provisioner: it implements the Provisioner interface expected by
 	// the controller
 	csiProvisioner := ctrl.NewCSIProvisioner(
@@ -478,8 +485,7 @@ func main() {
 		*controllerPublishReadOnly,
 		*preventVolumeModeConversion,
 		pvcNodeStore,
-		*secretCacheTTL,
-		*secretCacheMaxEntries,
+		secretCache,
 	)
 
 	var capacityController *capacity.Controller
