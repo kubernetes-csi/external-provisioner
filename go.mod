@@ -3,9 +3,9 @@ module github.com/kubernetes-csi/external-provisioner/v6
 go 1.26.0
 
 require (
-	github.com/container-storage-interface/spec v1.14.0
+	github.com/container-storage-interface/spec v1.13.0
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/kubernetes-csi/csi-lib-utils v0.26.0-beta.0
+	github.com/kubernetes-csi/csi-lib-utils v0.26.0-beta.1
 	github.com/kubernetes-csi/csi-test/v5 v5.6.0
 	github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0
 	github.com/miekg/dns v1.1.73 // indirect
