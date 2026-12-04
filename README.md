@@ -72,6 +72,10 @@ Note that the external-provisioner does not scale with more replicas. Only one e
 
 * `--kube-api-burst <num>`: The number of requests to the Kubernetes API server, exceeding the QPS, that can be sent at any given time. Defaults to `10`.
 
+* `--secret-cache-ttl <duration>`: How long the data of the Secrets holding provisioner credentials is cached, so that many volumes sharing one Secret do not each read it from the API server. An entry expires this long after it was read (use does not extend it). A rotated or deleted Secret is noticed by then, or earlier, possibly after several attempts, when the CSI driver refuses the cached credentials (gRPC `Unauthenticated` or `PermissionDenied`). The cache is shared by all volumes using the same Secret. Defaults to `0`, which disables the cache.
+
+* `--secret-cache-max-entries <num>`: Maximum number of Secrets held by the cache. When the cache is full, the least recently used Secret is evicted. Ignored when `--secret-cache-ttl` is `0`, must be at least `1` otherwise. Defaults to `128`.
+
 * `--cloning-protection-threads <num>`: Number of simultaneously running threads, handling cloning finalizer removal. Defaults to `1`.
 
 * `--snapshot-orphan-sweep-interval <duration>`: How often to check for orphaned snapshot source-protection finalizers. These finalizers can become stuck if the provisioner crashes during snapshot-based provisioning. Set to `0` to disable. Defaults to `5m`.

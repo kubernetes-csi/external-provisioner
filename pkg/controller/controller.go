@@ -61,6 +61,7 @@ import (
 	"github.com/kubernetes-csi/csi-lib-utils/connection"
 	"github.com/kubernetes-csi/csi-lib-utils/metrics"
 	"github.com/kubernetes-csi/csi-lib-utils/rpc"
+	"github.com/kubernetes-csi/csi-lib-utils/secretcache"
 	snapapi "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	snapclientset "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
 	referenceGrantv1beta1 "sigs.k8s.io/gateway-api/pkg/client/listers/apis/v1beta1"
@@ -301,6 +302,7 @@ type csiProvisioner struct {
 	referenceGrantLister                  referenceGrantv1beta1.ReferenceGrantLister
 	extraCreateMetadata                   bool
 	eventRecorder                         record.EventRecorder
+	secretCache                           *secretcache.Cache
 	nodeDeployment                        *internalNodeDeployment
 	controllerPublishReadOnly             bool
 	preventVolumeModeConversion           bool
@@ -387,6 +389,7 @@ func NewCSIProvisioner(client kubernetes.Interface,
 	controllerPublishReadOnly bool,
 	preventVolumeModeConversion bool,
 	pvcNodeStore TopologyProvider,
+	secretCache *secretcache.Cache,
 ) controller.Provisioner {
 	broadcaster := record.NewBroadcaster()
 	broadcaster.StartLogging(klog.Infof)
@@ -423,6 +426,7 @@ func NewCSIProvisioner(client kubernetes.Interface,
 		controllerPublishReadOnly:             controllerPublishReadOnly,
 		preventVolumeModeConversion:           preventVolumeModeConversion,
 		pvcNodeStore:                          pvcNodeStore,
+		secretCache:                           secretCache,
 	}
 	if nodeDeployment != nil {
 		provisioner.nodeDeployment = &internalNodeDeployment{
@@ -570,12 +574,13 @@ type annotatedSecretParams struct {
 }
 
 type prepareProvisionResult struct {
-	fsType              string
-	migratedVolume      bool
-	req                 *csi.CreateVolumeRequest
-	csiPVSource         *v1.CSIPersistentVolumeSource
-	provDeletionSecrets *annotatedSecretParams
-	provModifySecrets   *annotatedSecretParams
+	fsType               string
+	migratedVolume       bool
+	req                  *csi.CreateVolumeRequest
+	csiPVSource          *v1.CSIPersistentVolumeSource
+	provDeletionSecrets  *annotatedSecretParams
+	provModifySecrets    *annotatedSecretParams
+	provisionerSecretRef *v1.SecretReference
 }
 
 // prepareProvision does non-destructive parameter checking and preparations for provisioning a volume.
@@ -747,7 +752,7 @@ func (p *csiProvisioner) prepareProvision(ctx context.Context, claim *v1.Persist
 	if err != nil {
 		return nil, controller.ProvisioningNoChange, err
 	}
-	provisionerCredentials, err := getCredentials(ctx, p.client, provisionerSecretRef)
+	provisionerCredentials, err := p.getCredentials(ctx, provisionerSecretRef)
 	if err != nil {
 		return nil, controller.ProvisioningNoChange, err
 	}
@@ -834,6 +839,8 @@ func (p *csiProvisioner) prepareProvision(ctx context.Context, claim *v1.Persist
 		csiPVSource:         csiPVSource,
 		provDeletionSecrets: deletionAnnSecrets,
 		provModifySecrets:   modifyAnnSecrets,
+
+		provisionerSecretRef: provisionerSecretRef,
 	}, controller.ProvisioningNoChange, nil
 
 }
@@ -899,6 +906,7 @@ func (p *csiProvisioner) Provision(ctx context.Context, options controller.Provi
 		mayReschedule := p.supportsTopology() &&
 			len(options.SelectedNodeName) > 0
 		state := checkError(err, mayReschedule)
+		p.invalidateIfRefused(err, result.provisionerSecretRef, req.Secrets)
 		klog.V(5).Infof("CreateVolume failed, supports topology = %v, node selected %v => may reschedule = %v => state = %v: %v",
 			p.supportsTopology(),
 			options.SelectedNodeName,
@@ -929,7 +937,7 @@ func (p *csiProvisioner) Provision(ctx context.Context, options controller.Provi
 		delReq := &csi.DeleteVolumeRequest{
 			VolumeId: rep.GetVolume().GetVolumeId(),
 		}
-		err = cleanupVolume(ctx, p, delReq, provisionerCredentials)
+		err = cleanupVolume(ctx, p, delReq, provisionerCredentials, result.provisionerSecretRef)
 		if err != nil {
 			capErr = fmt.Errorf("%v. Cleanup of volume %s failed, volume is orphaned: %v", capErr, pvName, err)
 		}
@@ -947,7 +955,7 @@ func (p *csiProvisioner) Provision(ctx context.Context, options controller.Provi
 			delReq := &csi.DeleteVolumeRequest{
 				VolumeId: rep.GetVolume().GetVolumeId(),
 			}
-			err = cleanupVolume(ctx, p, delReq, provisionerCredentials)
+			err = cleanupVolume(ctx, p, delReq, provisionerCredentials, result.provisionerSecretRef)
 			if err != nil {
 				sourceErr = fmt.Errorf("%v. cleanup of volume %s failed, volume is orphaned: %v", sourceErr, pvName, err)
 			}
@@ -1448,7 +1456,7 @@ func (p *csiProvisioner) Delete(ctx context.Context, volume *v1.PersistentVolume
 		VolumeId: volumeId,
 	}
 
-	err = p.handleSecretsForDeletion(ctx, volume, &req, migratedVolume)
+	secretRef, err := p.handleSecretsForDeletion(ctx, volume, &req, migratedVolume)
 	if err != nil {
 		return err
 	}
@@ -1461,12 +1469,16 @@ func (p *csiProvisioner) Delete(ctx context.Context, volume *v1.PersistentVolume
 	}
 
 	_, err = p.csiClient.DeleteVolume(deleteCtx, &req)
+	p.invalidateIfRefused(err, secretRef, req.Secrets)
 
 	return err
 }
 
-func (p *csiProvisioner) handleSecretsForDeletion(ctx context.Context, volume *v1.PersistentVolume, req *csi.DeleteVolumeRequest, migratedVolume bool) error {
-	var err error
+// handleSecretsForDeletion sets req.Secrets. It returns the Secret they were successfully read
+// from, or nil if none was read (none configured, or the read failed and deletion goes on
+// without credentials).
+func (p *csiProvisioner) handleSecretsForDeletion(ctx context.Context, volume *v1.PersistentVolume, req *csi.DeleteVolumeRequest, migratedVolume bool) (*v1.SecretReference, error) {
+	var usedRef *v1.SecretReference
 	if metav1.HasAnnotation(volume.ObjectMeta, annDeletionProvisionerSecretRefName) && metav1.HasAnnotation(volume.ObjectMeta, annDeletionProvisionerSecretRefNamespace) {
 		annDeletionSecretName := volume.Annotations[annDeletionProvisionerSecretRefName]
 		annDeletionSecretNamespace := volume.Annotations[annDeletionProvisionerSecretRefNamespace]
@@ -1474,25 +1486,28 @@ func (p *csiProvisioner) handleSecretsForDeletion(ctx context.Context, volume *v
 			provisionerSecretRef := &v1.SecretReference{}
 			provisionerSecretRef.Name = annDeletionSecretName
 			provisionerSecretRef.Namespace = annDeletionSecretNamespace
-			credentials, err := getCredentials(ctx, p.client, provisionerSecretRef)
+			credentials, err := p.getCredentials(ctx, provisionerSecretRef)
 			if err != nil {
 				// Continue with deletion, as the secret may have already been deleted.
 				klog.Errorf("failed to get credentials for volume %s: %s", volume.Name, err.Error())
+			} else {
+				usedRef = provisionerSecretRef
 			}
 			req.Secrets = credentials
 		} else if annDeletionSecretName == "" && annDeletionSecretNamespace == "" {
 			klog.V(2).Infof("volume %s does not need any deletion secrets", volume.Name)
 		}
 	} else {
-		err := p.getSecretsFromSC(ctx, volume, migratedVolume, req)
+		ref, err := p.getSecretsFromSC(ctx, volume, migratedVolume, req)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		usedRef = ref
 	}
-	return err
+	return usedRef, nil
 }
 
-func (p *csiProvisioner) getSecretsFromSC(ctx context.Context, volume *v1.PersistentVolume, migratedVolume bool, req *csi.DeleteVolumeRequest) error {
+func (p *csiProvisioner) getSecretsFromSC(ctx context.Context, volume *v1.PersistentVolume, migratedVolume bool, req *csi.DeleteVolumeRequest) (*v1.SecretReference, error) {
 	// get secrets if StorageClass specifies it
 	storageClassName := util.GetPersistentVolumeClass(volume)
 	if len(storageClassName) != 0 {
@@ -1502,14 +1517,14 @@ func (p *csiProvisioner) getSecretsFromSC(ctx context.Context, volume *v1.Persis
 				// TODO replace klog.TODO() once contextual logging is implemented for provisioner
 				storageClass, err = p.translator.TranslateInTreeStorageClassToCSI(klog.TODO(), p.supportsMigrationFromInTreePluginName, storageClass)
 				if err != nil {
-					return err
+					return nil, err
 				}
 			}
 
 			// Resolve provision secret credentials.
 			if volume.Spec.ClaimRef == nil {
 				klog.Warningf("claim reference does not exists in volume: %s, proceeding to delete without secrets.", volume.Name)
-				return nil
+				return nil, nil
 			}
 			provisionerSecretRef, err := getSecretReference(provisionerSecretParams, storageClass.Parameters, volume.Name, &v1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1518,20 +1533,22 @@ func (p *csiProvisioner) getSecretsFromSC(ctx context.Context, volume *v1.Persis
 				},
 			})
 			if err != nil {
-				return fmt.Errorf("failed to get secretreference for volume %s: %v", volume.Name, err)
+				return nil, fmt.Errorf("failed to get secretreference for volume %s: %v", volume.Name, err)
 			}
 
-			credentials, err := getCredentials(ctx, p.client, provisionerSecretRef)
+			credentials, err := p.getCredentials(ctx, provisionerSecretRef)
 			if err != nil {
 				// Continue with deletion, as the secret may have already been deleted.
 				klog.Errorf("Failed to get credentials for volume %s: %s", volume.Name, err.Error())
+				return nil, nil
 			}
 			req.Secrets = credentials
+			return provisionerSecretRef, nil
 		} else {
 			klog.Warningf("failed to get storageclass: %s, proceeding to delete without secrets. %v", storageClassName, err)
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (p *csiProvisioner) canDeleteVolume(volume *v1.PersistentVolume) error {
@@ -2012,21 +2029,8 @@ func resolveTemplate(template string, params map[string]string) (string, error) 
 	return resolved, nil
 }
 
-func getCredentials(ctx context.Context, k8s kubernetes.Interface, ref *v1.SecretReference) (map[string]string, error) {
-	if ref == nil {
-		return nil, nil
-	}
-
-	secret, err := k8s.CoreV1().Secrets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("error getting secret %s in namespace %s: %v", ref.Name, ref.Namespace, err)
-	}
-
-	credentials := map[string]string{}
-	for key, value := range secret.Data {
-		credentials[key] = string(value)
-	}
-	return credentials, nil
+func (p *csiProvisioner) getCredentials(ctx context.Context, ref *v1.SecretReference) (map[string]string, error) {
+	return p.secretCache.Get(ctx, ref)
 }
 
 func bytesToQuantity(bytes int64) resource.Quantity {
@@ -2082,7 +2086,32 @@ func checkError(err error, mayReschedule bool) controller.ProvisioningState {
 	return controller.ProvisioningFinished
 }
 
-func cleanupVolume(ctx context.Context, p *csiProvisioner, delReq *csi.DeleteVolumeRequest, provisionerCredentials map[string]string) error {
+// isCredentialsRefused reports whether err from CreateVolume or DeleteVolume shows that the
+// driver refused the credentials in the request. Keep this set small: each match can cost an
+// API read on the next Get, and retries against an unrotated Secret cache the same data again.
+func isCredentialsRefused(err error) bool {
+	switch status.Code(err) {
+	case codes.Unauthenticated, codes.PermissionDenied:
+		return true
+	}
+	return false
+}
+
+// invalidateIfRefused asks the cache to drop its copy of the Secret after the driver refused the
+// credentials. The copy is dropped only if it still equals used (the map sent to the driver); a
+// different copy is assumed newer and kept. The next read can still return old data, so a rotated
+// Secret may take more than one refusal to be picked up.
+func (p *csiProvisioner) invalidateIfRefused(err error, ref *v1.SecretReference, used map[string]string) {
+	if ref == nil || !isCredentialsRefused(err) {
+		return
+	}
+	klog.V(2).Infof("Driver refused the credentials from Secret %s/%s (code %s), dropping its cached copy", ref.Namespace, ref.Name, status.Code(err))
+	p.secretCache.Invalidate(ref, used)
+}
+
+// cleanupVolume deletes a volume that CreateVolume created but Provision cannot use. If the driver
+// refuses the credentials, the cached Secret is invalidated like in Provision and Delete.
+func cleanupVolume(ctx context.Context, p *csiProvisioner, delReq *csi.DeleteVolumeRequest, provisionerCredentials map[string]string, secretRef *v1.SecretReference) error {
 	var err error
 	delReq.Secrets = provisionerCredentials
 	deleteCtx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -2093,6 +2122,7 @@ func cleanupVolume(ctx context.Context, p *csiProvisioner, delReq *csi.DeleteVol
 			break
 		}
 	}
+	p.invalidateIfRefused(err, secretRef, provisionerCredentials)
 	return err
 }
 
