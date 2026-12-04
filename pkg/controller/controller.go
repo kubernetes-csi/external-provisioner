@@ -574,12 +574,12 @@ type annotatedSecretParams struct {
 }
 
 type prepareProvisionResult struct {
-	fsType              string
-	migratedVolume      bool
-	req                 *csi.CreateVolumeRequest
-	csiPVSource         *v1.CSIPersistentVolumeSource
-	provDeletionSecrets *annotatedSecretParams
-	provModifySecrets   *annotatedSecretParams
+	fsType               string
+	migratedVolume       bool
+	req                  *csi.CreateVolumeRequest
+	csiPVSource          *v1.CSIPersistentVolumeSource
+	provDeletionSecrets  *annotatedSecretParams
+	provModifySecrets    *annotatedSecretParams
 	provisionerSecretRef *v1.SecretReference
 }
 
