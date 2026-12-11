@@ -20,8 +20,10 @@ package capacity
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -750,71 +752,85 @@ func (c *Controller) DescribeWithStability(ch chan<- *metrics.Desc) {
 
 // CollectWithStability implements the metrics.StableCollector interface.
 func (c *Controller) CollectWithStability(ch chan<- metrics.Metric) {
-	c.capacitiesLock.Lock()
-	defer c.capacitiesLock.Unlock()
+	desired, current, capacities := c.capacityMetricsSnapshot()
 
-	ch <- metrics.NewLazyConstMetric(objectsGoalDesc,
-		metrics.GaugeValue,
-		float64(c.getObjectsGoal()),
-	)
-	ch <- metrics.NewLazyConstMetric(objectsCurrentDesc,
-		metrics.GaugeValue,
-		float64(c.getObjectsCurrent()),
-	)
-	ch <- metrics.NewLazyConstMetric(objectsObsoleteDesc,
-		metrics.GaugeValue,
-		float64(c.getObjectsObsolete()),
-	)
-}
-
-// getObjectsGoal is called during metrics gathering and calculates the number
-// of CSIStorageCapacity objects which are are meant to
-// to exist.
-func (c *Controller) getObjectsGoal() int64 {
-	return int64(len(c.capacities))
-}
-
-// getObjectsCurrent is called during metrics gathering and calculates the number
-// of CSIStorageCapacity objects which are currently exist and are meant to
-// continue to exist.
-func (c *Controller) getObjectsCurrent() int64 {
-	current := int64(0)
-	for _, capacity := range c.capacities {
-		if capacity != nil {
-			current++
-		}
+	keys := make(map[capacityTopologyKey]struct{}, len(desired))
+	for _, item := range desired {
+		selector := item.segment.GetLabelSelector()
+		key := capacityTopologyKey{item.storageClassName, topologyLabelsKey(selector.MatchLabels)}
+		keys[key] = struct{}{}
 	}
-	return current
-}
 
-// getObsoleteObjects is called during metrics gathering and calculates the number
-// of CSIStorageCapacity objects which currently exist (according to our informer)
-// and which are no longer needed.
-func (c *Controller) getObjectsObsolete() int64 {
-	obsolete := int64(0)
-	capacities, _ := c.cInformer.Lister().List(labels.Everything())
-	if capacities == nil {
-		// Shouldn't happen, local operation.
-		return 0
-	}
+	obsolete := 0
 	for _, capacity := range capacities {
 		if !c.isManaged(capacity) {
 			continue
 		}
-		if c.isObsolete(capacity) {
+		selector := capacity.NodeTopology
+		// WorkItem.equals compares the exact selector. Desired selectors are
+		// always non-nil and have a nil MatchExpressions slice.
+		if selector == nil || selector.MatchExpressions != nil {
+			obsolete++
+			continue
+		}
+		key := capacityTopologyKey{capacity.StorageClassName, topologyLabelsKey(selector.MatchLabels)}
+		if _, exists := keys[key]; !exists {
 			obsolete++
 		}
 	}
-	return obsolete
+
+	ch <- metrics.NewLazyConstMetric(objectsGoalDesc, metrics.GaugeValue, float64(len(desired)))
+	ch <- metrics.NewLazyConstMetric(objectsCurrentDesc, metrics.GaugeValue, float64(current))
+	ch <- metrics.NewLazyConstMetric(objectsObsoleteDesc, metrics.GaugeValue, float64(obsolete))
 }
 
-func (c *Controller) isObsolete(capacity *storagev1.CSIStorageCapacity) bool {
-	for item := range c.capacities {
-		if item.equals(capacity) {
-			return false
+func (c *Controller) capacityMetricsSnapshot() ([]WorkItem, int, []*storagev1.CSIStorageCapacity) {
+	c.capacitiesLock.Lock()
+	defer c.capacitiesLock.Unlock()
+
+	// Topology segments and objects returned by the lister are read-only.
+	// Copy the work items and read the cache before allowing the desired
+	// state to change, then compare the snapshots outside the lock.
+	desired := make([]WorkItem, 0, len(c.capacities))
+	current := 0
+	for item, capacity := range c.capacities {
+		desired = append(desired, item)
+		if capacity != nil {
+			current++
 		}
 	}
-	return true
+	capacities, _ := c.cInformer.Lister().List(labels.Everything())
+	return desired, current, capacities
+}
+
+type capacityTopologyKey struct {
+	storageClassName string
+	matchLabels      string
+}
+
+func topologyLabelsKey(labels map[string]string) string {
+	if labels == nil {
+		return ""
+	}
+
+	labelNames := make([]string, 0, len(labels))
+	for name := range labels {
+		labelNames = append(labelNames, name)
+	}
+	slices.Sort(labelNames)
+
+	// Prefix the non-nil map with a marker to distinguish it from nil, and
+	// prefix each name and value with its length to avoid ambiguous keys.
+	var buf [128]byte
+	key := append(buf[:0], 1)
+	for _, name := range labelNames {
+		value := labels[name]
+		key = binary.AppendUvarint(key, uint64(len(name)))
+		key = append(key, name...)
+		key = binary.AppendUvarint(key, uint64(len(value)))
+		key = append(key, value...)
+	}
+	return string(key)
 }
 
 // isOwnedByUs implements the same logic as https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1?tab=doc#IsControlledBy,
