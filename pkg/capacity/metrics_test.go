@@ -55,6 +55,7 @@ func metricsCapacity(name, class string, selector *metav1.LabelSelector) *storag
 	}
 }
 
+// TestCapacityMetricsObsolete checks that each object without an exact topology match counts as obsolete.
 func TestCapacityMetricsObsolete(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -85,6 +86,7 @@ func TestCapacityMetricsObsolete(t *testing.T) {
 	}
 }
 
+// TestCapacityMetricsSendsOutsideLock checks that a blocked metric send leaves the capacity lock available.
 func TestCapacityMetricsSendsOutsideLock(t *testing.T) {
 	c, _ := newCapacityMetricsController()
 	ch := make(chan metrics.Metric)
@@ -104,6 +106,7 @@ func TestCapacityMetricsSendsOutsideLock(t *testing.T) {
 	}
 }
 
+// BenchmarkCapacityMetricsGather measures gather time and allocations as the number of nodes grows.
 func BenchmarkCapacityMetricsGather(b *testing.B) {
 	for _, count := range []int{100, 500, 1000, 2000} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
