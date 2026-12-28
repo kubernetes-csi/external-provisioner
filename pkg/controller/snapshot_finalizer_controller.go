@@ -2,12 +2,14 @@ package controller
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/rpc"
 	"github.com/kubernetes-csi/external-provisioner/v6/pkg/features"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	v1 "k8s.io/api/core/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -25,6 +28,27 @@ import (
 	crdv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	snapclientset "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
 )
+
+const defaultPreflightTimeout = 30 * time.Second
+
+var defaultPreflightBackoff = wait.Backoff{
+	Duration: time.Second,
+	Factor:   2.0,
+	Jitter:   0.1,
+	Steps:    math.MaxInt32,
+	Cap:      30 * time.Second,
+}
+
+// SnapshotFinalizerOption configures optional dependencies on SnapshotFinalizerController.
+type SnapshotFinalizerOption func(*SnapshotFinalizerController)
+
+// WithKubeClient configures a Kubernetes client used during preflight to verify
+// update permission on VolumeSnapshots via SelfSubjectAccessReview.
+func WithKubeClient(kubeClient kubernetes.Interface) SnapshotFinalizerOption {
+	return func(c *SnapshotFinalizerController) {
+		c.kubeClient = kubeClient
+	}
+}
 
 // SnapshotFinalizerController periodically sweeps all VolumeSnapshots (via a
 // local informer cache) looking for the provisioner's source-protection
@@ -36,11 +60,14 @@ import (
 //   - Duplicate provisioning race where the second attempt fails permanently
 //   - PVC deletion while provisioning is still in progress
 type SnapshotFinalizerController struct {
+	kubeClient       kubernetes.Interface
 	snapshotClient   snapclientset.Interface
 	snapshotInformer cache.SharedInformer
 	claimLister      corelisters.PersistentVolumeClaimLister
 
-	resyncInterval time.Duration
+	resyncInterval   time.Duration
+	preflightTimeout time.Duration
+	preflightBackoff wait.Backoff
 }
 
 // NewSnapshotFinalizerController creates a new controller for removing orphaned
@@ -51,6 +78,7 @@ func NewSnapshotFinalizerController(
 	claimLister corelisters.PersistentVolumeClaimLister,
 	controllerCapabilities rpc.ControllerCapabilitySet,
 	sweepInterval time.Duration,
+	opts ...SnapshotFinalizerOption,
 ) *SnapshotFinalizerController {
 	if snapshotClient == nil {
 		return nil
@@ -60,24 +88,35 @@ func NewSnapshotFinalizerController(
 	}
 
 	snapshotInformer := cache.NewSharedInformer(
-		&cache.ListWatch{
-			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
-				return snapshotClient.SnapshotV1().VolumeSnapshots("").List(context.Background(), options)
+		cache.ToListWatcherWithWatchListSemantics(
+			&cache.ListWatch{
+				ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+					return snapshotClient.SnapshotV1().VolumeSnapshots("").List(context.Background(), options)
+				},
+				WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+					return snapshotClient.SnapshotV1().VolumeSnapshots("").Watch(context.Background(), options)
+				},
 			},
-			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
-				return snapshotClient.SnapshotV1().VolumeSnapshots("").Watch(context.Background(), options)
-			},
-		},
+			snapshotClient,
+		),
 		&crdv1.VolumeSnapshot{},
 		10*time.Minute,
 	)
 
-	return &SnapshotFinalizerController{
+	c := &SnapshotFinalizerController{
 		snapshotClient:   snapshotClient,
 		snapshotInformer: snapshotInformer,
 		claimLister:      claimLister,
 		resyncInterval:   sweepInterval,
+		preflightTimeout: defaultPreflightTimeout,
+		preflightBackoff: defaultPreflightBackoff,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }
 
 // Run starts the controller's periodic sweep loop.
@@ -85,13 +124,8 @@ func (c *SnapshotFinalizerController) Run(ctx context.Context, wg *sync.WaitGrou
 	klog.Info("Starting SnapshotFinalizerProtection controller")
 	defer utilruntime.HandleCrash()
 
-	// Preflight: verify we have list/watch permissions on VolumeSnapshots.
-	// These are optional RBAC verbs, so exit gracefully if forbidden.
-	if _, err := c.snapshotClient.SnapshotV1().VolumeSnapshots("").List(ctx, metav1.ListOptions{Limit: 1}); err != nil {
-		if apierrs.IsForbidden(err) {
-			klog.V(3).Infof("SnapshotFinalizerProtection: disabled, missing list permission on volumesnapshots: %v", err)
-			return
-		}
+	if !c.preflight(ctx) {
+		return
 	}
 
 	go c.snapshotInformer.Run(ctx.Done())
@@ -114,6 +148,117 @@ func (c *SnapshotFinalizerController) Run(ctx context.Context, wg *sync.WaitGrou
 	klog.Info("Started SnapshotFinalizerProtection controller")
 	<-ctx.Done()
 	klog.Info("Shutting down SnapshotFinalizerProtection controller")
+}
+
+// preflight verifies that the provisioner has the optional RBAC permissions
+// ("list", "watch", and "update") on VolumeSnapshots before starting the
+// informer. It returns true when the controller should proceed, and false when
+// missing permissions or context cancellation should disable it. Transient
+// errors are retried with backoff instead of starting the informer unverified.
+func (c *SnapshotFinalizerController) preflight(ctx context.Context) bool {
+	backoff := c.preflightBackoff
+	if backoff.Steps <= 0 {
+		backoff = defaultPreflightBackoff
+	}
+	timeout := c.preflightTimeout
+	if timeout <= 0 {
+		timeout = defaultPreflightTimeout
+	}
+
+	var permitted bool
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		ok, err := c.checkPermissions(ctx, timeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			klog.Warningf("SnapshotFinalizerProtection: transient error checking volumesnapshot permissions, will retry: %v", err)
+			return false, nil
+		}
+		permitted = ok
+		return true, nil
+	})
+	if err != nil {
+		return false
+	}
+	return permitted
+}
+
+func (c *SnapshotFinalizerController) checkPermissions(ctx context.Context, timeout time.Duration) (bool, error) {
+	listCtx, listCancel := context.WithTimeout(ctx, timeout)
+	list, err := c.snapshotClient.SnapshotV1().VolumeSnapshots("").List(listCtx, metav1.ListOptions{Limit: 1})
+	listCancel()
+	if err != nil {
+		if apierrs.IsForbidden(err) {
+			klog.V(3).Infof("SnapshotFinalizerProtection: disabled, missing list permission on volumesnapshots: %v", err)
+			return false, nil
+		}
+		return false, err
+	}
+
+	var resourceVersion string
+	if list != nil {
+		resourceVersion = list.ResourceVersion
+	}
+
+	watchCtx, watchCancel := context.WithTimeout(ctx, timeout)
+	timeoutSeconds := int64(1)
+	watcher, err := c.snapshotClient.SnapshotV1().VolumeSnapshots("").Watch(watchCtx, metav1.ListOptions{
+		ResourceVersion: resourceVersion,
+		TimeoutSeconds:  &timeoutSeconds,
+	})
+	watchCtxErr := watchCtx.Err()
+	if watcher != nil {
+		watcher.Stop()
+	}
+	watchCancel()
+	if err == nil && watchCtxErr != nil {
+		// client-go's Request.Watch converts timeout errors into (emptyWatch, nil).
+		err = watchCtxErr
+	}
+	if err != nil {
+		if apierrs.IsForbidden(err) {
+			klog.V(3).Infof("SnapshotFinalizerProtection: disabled, missing watch permission on volumesnapshots: %v", err)
+			return false, nil
+		}
+		return false, err
+	}
+
+	if c.kubeClient != nil {
+		sarCtx, sarCancel := context.WithTimeout(ctx, timeout)
+		sar, err := c.kubeClient.AuthorizationV1().SelfSubjectAccessReviews().Create(
+			sarCtx,
+			&authorizationv1.SelfSubjectAccessReview{
+				Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+					ResourceAttributes: &authorizationv1.ResourceAttributes{
+						Group:    snapshotAPIGroup,
+						Version:  crdv1.SchemeGroupVersion.Version,
+						Resource: "volumesnapshots",
+						Verb:     "update",
+					},
+				},
+			},
+			metav1.CreateOptions{},
+		)
+		sarCancel()
+		if err != nil {
+			if apierrs.IsForbidden(err) || apierrs.IsNotFound(err) {
+				klog.V(4).Infof("SnapshotFinalizerProtection: unable to verify update permission via SelfSubjectAccessReview, proceeding with list/watch permissions: %v", err)
+				return true, nil
+			}
+			return false, err
+		}
+		if sar == nil || !sar.Status.Allowed {
+			reason := ""
+			if sar != nil {
+				reason = sar.Status.Reason
+			}
+			klog.V(3).Infof("SnapshotFinalizerProtection: disabled, missing update permission on volumesnapshots (reason: %q)", reason)
+			return false, nil
+		}
+	}
+
+	return true, nil
 }
 
 // sweepOrphanedFinalizers iterates VolumeSnapshots from the local informer cache

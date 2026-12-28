@@ -652,6 +652,7 @@ func main() {
 				claimLister,
 				controllerCapabilities,
 				*snapshotOrphanSweepInterval,
+				ctrl.WithKubeClient(clientset),
 			)
 		}
 	}
