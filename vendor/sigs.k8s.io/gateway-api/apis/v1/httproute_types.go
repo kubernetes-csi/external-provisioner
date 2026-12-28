@@ -108,8 +108,16 @@ type HTTPRouteSpec struct {
 	// * Characters in a matching non-wildcard hostname.
 	// * Characters in a matching hostname.
 	//
-	// If ties exist across multiple Routes, the matching precedence rules for
-	// HTTPRouteMatches takes over.
+	// When multiple HTTPRoutes attach to the same Listener and yield identical
+	// Listener/Route intersected hostnames, implementations SHOULD evaluate
+	// precedence using the original hostnames configured on the Route, not the
+	// calculated Listener/Route hostname intersection.
+	//
+	// Resolving Route precedence using original Route hostname specificity is an
+	// Extended feature. Implementations that support this behavior SHOULD claim
+	// support for the `GatewayRouteHostnameIntersectionPrecedence` feature.
+	// Implementations that do not support this feature MAY evaluate precedence
+	// using the calculated Listener/Route hostname intersection.
 	//
 	// Support: Core
 	//
@@ -122,7 +130,7 @@ type HTTPRouteSpec struct {
 	//
 	// +optional
 	// +listType=atomic
-	// <gateway:experimental:validation:XValidation:message="Rule name must be unique within the route",rule="self.all(l1, !has(l1.name) || self.exists_one(l2, has(l2.name) && l1.name == l2.name))">
+	// +kubebuilder:validation:XValidation:message="Rule name must be unique within the route",rule="self.all(l1, !has(l1.name) || self.exists_one(l2, has(l2.name) && l1.name == l2.name))"
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:default={{matches: {{path: {type: "PathPrefix", value: "/"}}}}}
@@ -312,12 +320,18 @@ type HTTPRouteRule struct {
 
 	// Retry defines the configuration for when to retry an HTTP request.
 	//
+	// A request is retried when attempts is greater than 0 and the backend did
+	// not process it. This is the case when the connection could not be
+	// established, or when the backend explicitly rejected the request, either
+	// before processing it or with one of the configured status codes.
+	//
 	// Support: Extended
 	//
 	// +optional
-	// <gateway:experimental>
 	Retry *HTTPRouteRetry `json:"retry,omitempty"`
 
+	// Deprecated: use the Backend resource for session persistence (GEP-4894).
+	//
 	// SessionPersistence defines and configures session persistence
 	// for the route rule.
 	//
@@ -385,8 +399,15 @@ type HTTPRouteTimeouts struct {
 
 // HTTPRouteRetry defines retry configuration for an HTTPRoute.
 //
-// Implementations SHOULD retry on connection errors (disconnect, reset, timeout,
-// TCP failure) if a retry stanza is configured.
+// Implementations SHOULD retry when a retry stanza is configured and the
+// connection could not be established (e.g., connect timeout, connection
+// refused, TLS handshake failure), or the backend explicitly rejected the
+// request before processing it (e.g., HTTP/2 REFUSED_STREAM, gRPC UNAVAILABLE)
+//
+// Implementations SHOULD NOT retry by default on failures where the request
+// may have been processed (e.g., a connection reset after the request was
+// sent). Implementations that do retry on such conditions MUST clearly
+// document this behavior, as it is unsafe for non-idempotent requests.
 type HTTPRouteRetry struct {
 	// Codes defines the HTTP response status codes for which a backend request
 	// should be retried.
@@ -398,33 +419,32 @@ type HTTPRouteRetry struct {
 	Codes []HTTPRouteRetryStatusCode `json:"codes,omitempty"`
 
 	// Attempts specifies the maximum number of times an individual request
-	// from the gateway to a backend should be retried.
+	// from the Gateway to a backend should be retried in addition to the
+	// initial request.
 	//
 	// If the maximum number of retries has been attempted without a successful
 	// response from the backend, the Gateway MUST return an error.
 	//
-	// When this field is unspecified, the number of times to attempt to retry
-	// a backend request is implementation-specific.
+	// An explicit zero value MUST disable retries.
 	//
 	// Support: Extended
 	//
 	// +optional
-	// +kubebuilder:validation:Minimum:=1
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum:=0
 	Attempts *int `json:"attempts,omitempty"`
 
-	// Backoff specifies the minimum duration a Gateway should wait between
+	// Backoff specifies the base interval for a backoff strategy between
 	// retry attempts and is represented in Gateway API Duration formatting.
+	// The duration a Gateway waits before a retry attempt is determined
+	// by the base interval and the implementation's retry strategy.
 	//
-	// For example, setting the `rules[].retry.backoff` field to the value
-	// `100ms` will cause a backend request to first be retried approximately
-	// 100 milliseconds after timing out or receiving a response code configured
-	// to be retriable.
-	//
-	// An implementation MAY use an exponential or alternative backoff strategy
-	// for subsequent retry attempts, MAY cap the maximum backoff duration to
-	// some amount greater than the specified minimum, and MAY add arbitrary
-	// jitter to stagger requests, as long as unsuccessful backend requests are
-	// not retried before the configured minimum duration.
+	// Implementations MAY add random jitter and MAY cap the delay at an
+	// implementation-defined maximum, which SHOULD NOT be less than the base
+	// interval. The precise backoff curve and jitter calculation are
+	// implementation-specific and not exposed in the Gateway API specification.
+	// Implementations typically apply exponential backoff with jitter to
+	// mitigate thundering-herd issues.
 	//
 	// If a Request timeout (`rules[].timeouts.request`) is configured on the
 	// route, the entire duration of the initial request and any retry attempts
@@ -436,18 +456,23 @@ type HTTPRouteRetry struct {
 	// If a BackendRequest timeout (`rules[].timeouts.backendRequest`) is
 	// configured on the route, any retry attempts which reach the configured
 	// BackendRequest timeout duration without a response SHOULD be canceled if
-	// possible and the Gateway should wait for at least the specified backoff
-	// duration before attempting to retry the backend request again.
+	// possible and the Gateway SHOULD schedule the next retry attempt according
+	// to the configured backoff.
 	//
 	// If a BackendRequest timeout is _not_ configured on the route, retry
 	// attempts MAY time out after an implementation default duration, or MAY
 	// remain pending until a configured Request timeout or implementation
 	// default duration for total request time is reached.
 	//
-	// When this field is unspecified, the time to wait between retry attempts
-	// is implementation-specific.
+	// When this field is unspecified, the backoff strategy and base interval
+	// are implementation-specific.
 	//
-	// Support: Extended
+	// Implementations which retry immediately with no backoff MUST NOT advertise
+	// support for this field and MUST set the Accepted Condition for the Route
+	// to `status: False` with a Reason of `UnsupportedValue` when this field is
+	// set.
+	//
+	// Support: Implementation-specific
 	//
 	// +optional
 	Backoff *Duration `json:"backoff,omitempty"`
@@ -471,7 +496,6 @@ type HTTPRouteRetry struct {
 //
 // +kubebuilder:validation:Minimum:=400
 // +kubebuilder:validation:Maximum:=599
-// <gateway:experimental>
 type HTTPRouteRetryStatusCode int
 
 // PathMatchType specifies the semantics of how HTTP paths should be compared.
@@ -1688,9 +1712,8 @@ type HTTPExternalAuthFilter struct {
 	// to be.
 	//
 	// It is expected that implementations will buffer the request body up to
-	// `forwardBody.maxSize` bytes. Bodies over that size must be rejected with a
-	// 4xx series error (413 or 403 are common examples), and fail processing
-	// of the filter.
+	// `forwardBody.maxSize` bytes. Bodies over that size must be rejected with
+	// a 413 status code, and fail processing of the filter.
 	//
 	// If unset, or `forwardBody.maxSize` is set to `0`, then the body will not
 	// be forwarded.
@@ -1768,11 +1791,32 @@ type HTTPAuthConfig struct {
 	// +kubebuilder:validation:MaxItems=64
 	AllowedRequestHeaders []string `json:"allowedHeaders,omitempty"`
 
-	// AllowedResponseHeaders specifies what headers from the authorization response
-	// will be copied into the request to the backend.
+	// AllowedResponseHeaders specifies which headers from the authorization
+	// response will be copied into the request to the backend.
 	//
-	// If this list is empty, then all headers from the authorization server
-	// except Authority or Host must be copied.
+	// If this list is empty, then no headers are to be copied from the
+	// authorization response.
+	//
+	// In order to prevent request smuggling, configuration MUST be rejected if
+	// any of the following control headers are listed:
+	// * `Content-Length`
+	// * `Transfer-Encoding`
+	// * `TE`
+	// * `Connection`
+	// * `Keep-Alive`
+	// * `Upgrade`
+	// * `Proxy-Connection`
+	// * `Trailer`
+	// * `HTTP2-Settings`
+	// * `Expect`
+	// * `Host`
+	// * `Authority`
+	// * `:authority`
+	// * `Proxy-Authenticate`
+	// * `Proxy-Authorization`
+	//
+	// Headers named by the authorization response's `Connection` header
+	// MUST also be rejected.
 	//
 	// +optional
 	// +listType=set
@@ -1788,17 +1832,13 @@ type HTTPAuthConfig struct {
 type ForwardBodyConfig struct {
 	// MaxSize specifies how large in bytes the largest body that will be buffered
 	// and sent to the authorization server. If the body size is larger than
-	// `maxSize`, then the body sent to the authorization server must be
-	// truncated to `maxSize` bytes.
+	// `maxSize`, then the request must be rejected with a 413 status code,
+	// and fail processing of the filter.
 	//
-	// Experimental note: This behavior needs to be checked against
-	// various dataplanes; it may need to be changed.
-	// See https://github.com/kubernetes-sigs/gateway-api/pull/4001#discussion_r2291405746
-	// for more.
-	//
-	// If 0, the body will not be sent to the authorization server.
+	// If unset, or set to 0, the body will not be sent to the authorization server.
 	// +optional
-	MaxSize uint16 `json:"maxSize,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	MaxSize int32 `json:"maxSize,omitempty"`
 }
 
 // HTTPBackendRef defines how a HTTPRoute forwards a HTTP request.
